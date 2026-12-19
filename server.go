@@ -5,6 +5,7 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -390,7 +391,12 @@ func (s *AppServer) syncTaskOnceInternal(ctx context.Context, taskID string, dow
 				RemoteURL: item.URL,
 				FileName:  item.FileName,
 			}
-			if prev, ok := existingMap[item.URL]; ok && prev.LocalFile != "" {
+			prev, ok := existingMap[item.URL]
+			if !ok && item.URL == "" && existing != nil && idx < len(existing.Images) && existing.Images[idx].RemoteURL == "" {
+				// Base64 results carry no URL to match on: reuse the file saved for the same position.
+				prev, ok = existing.Images[idx], true
+			}
+			if ok && prev.LocalFile != "" {
 				fullExisting := filepath.Join(s.store.ImagesDir(), filepath.Base(prev.LocalFile))
 				if _, statErr := os.Stat(fullExisting); statErr == nil {
 					saved.LocalFile = prev.LocalFile
@@ -400,20 +406,26 @@ func (s *AppServer) syncTaskOnceInternal(ctx context.Context, taskID string, dow
 				}
 			}
 
-			if saved.LocalFile == "" && downloadImages {
+			if saved.LocalFile == "" {
 				if item.URL != "" {
-					localName, dlErr := s.client.DownloadImage(ctx, item.URL, s.store.ImagesDir(), taskID, idx, item.FileName)
-					if dlErr == nil {
-						saved.LocalFile = localName
-						downloadedNewFile = true
-					} else {
-						log.Printf("[WARN] 下载任务 %s 图片失败: %v", taskID, dlErr)
+					if downloadImages {
+						localName, dlErr := s.client.DownloadImage(ctx, item.URL, s.store.ImagesDir(), taskID, idx, item.FileName)
+						if dlErr == nil {
+							saved.LocalFile = localName
+							downloadedNewFile = true
+						} else {
+							log.Printf("[WARN] 下载任务 %s 图片失败: %v", taskID, dlErr)
+						}
 					}
 				} else if item.B64JSON != "" {
+					// Base64 results have no URL to show or fetch later, so they are saved even with
+					// auto-download off.
 					localName, b64Err := SaveBase64Image(item.B64JSON, s.store.ImagesDir(), taskID, idx)
 					if b64Err == nil {
 						saved.LocalFile = localName
 						downloadedNewFile = true
+					} else {
+						log.Printf("[WARN] 保存任务 %s 的 Base64 图片失败: %v", taskID, b64Err)
 					}
 				}
 			}
@@ -1341,30 +1353,61 @@ func (s *AppServer) handleGenerate(w http.ResponseWriter, r *http.Request) {
 			}
 			// If value was lost/empty but local_ref exists on disk, recover it cleanly on server
 			if val == "" && localRef != "" {
-				if fullRef, safeErr := resolveSafeImagePath(s.store.ImagesDir(), localRef); safeErr == nil {
-					if rawBytes, readErr := os.ReadFile(fullRef); readErr == nil && len(rawBytes) > 0 {
-						ext := filepath.Ext(fullRef)
-						switch refMode {
-						case "compress_base64":
-							if uri, _, _, _, cErr := CompressImageBytesToBase64(rawBytes, cfg.CompressMaxDim, cfg.CompressQuality); cErr == nil {
-								val = uri
-								sr.Mode = "compress_base64"
-							}
-						case "raw_base64":
-							val = EncodeBytesToDataURI(rawBytes, ext)
-							sr.Mode = "raw_base64"
-						default:
-							upCtx, upCancel := context.WithTimeout(r.Context(), 45*time.Second)
-							pubURL, prov, upErr := s.client.UploadBytesToImageHost(upCtx, rawBytes, ext, hostOpts)
-							upCancel()
-							if upErr == nil && pubURL != "" {
-								val = pubURL
-								sr.RemoteURL = pubURL
-								sr.Provider = prov
-								sr.Mode = "upload"
-							}
+				status := http.StatusBadGateway
+				var recoverErr error
+				var rawBytes []byte
+				fullRef, safeErr := resolveSafeImagePath(s.store.ImagesDir(), localRef)
+				if safeErr != nil {
+					status, recoverErr = http.StatusBadRequest, safeErr
+				} else if rawBytes, recoverErr = os.ReadFile(fullRef); recoverErr != nil {
+					status = http.StatusBadRequest
+				} else if len(rawBytes) == 0 {
+					status, recoverErr = http.StatusBadRequest, errors.New("本地文件为空")
+				} else {
+					ext := filepath.Ext(fullRef)
+					switch refMode {
+					case "compress_base64":
+						uri, _, _, _, cErr := CompressImageBytesToBase64(rawBytes, cfg.CompressMaxDim, cfg.CompressQuality)
+						if cErr == nil {
+							val = uri
+							sr.Mode = "compress_base64"
+						} else {
+							status, recoverErr = http.StatusUnprocessableEntity, cErr
+						}
+					case "raw_base64":
+						val = EncodeBytesToDataURI(rawBytes, ext)
+						sr.Mode = "raw_base64"
+					default:
+						upCtx, upCancel := context.WithTimeout(r.Context(), 45*time.Second)
+						pubURL, prov, upErr := s.client.UploadBytesToImageHost(upCtx, rawBytes, ext, hostOpts)
+						upCancel()
+						if upErr == nil && pubURL != "" {
+							val = pubURL
+							sr.RemoteURL = pubURL
+							sr.Provider = prov
+							sr.Mode = "upload"
+						} else if upErr != nil {
+							recoverErr = upErr
+						} else {
+							recoverErr = errors.New("图床未返回图片地址")
 						}
 					}
+				}
+				// Never submit without a reference the user asked for: that bills a different (text-only) task.
+				if val == "" {
+					refName := sr.Label
+					if refName == "" {
+						refName = localRef
+					}
+					if logger != nil {
+						logger.Warn("server", "参考图恢复失败，已取消提交", map[string]any{
+							"local_ref": localRef,
+							"ref_mode":  refMode,
+							"error":     fmt.Sprint(recoverErr),
+						})
+					}
+					writeJSONError(w, status, fmt.Sprintf("参考图「%s」无法恢复，已取消提交以免丢失参考图: %v", refName, recoverErr))
+					return
 				}
 			}
 			if val == "" {
@@ -1532,18 +1575,26 @@ func (s *AppServer) handleGenerate(w http.ResponseWriter, r *http.Request) {
 				var savedImgs []SavedImage
 				for iIdx, item := range res.InlineImages {
 					saved := SavedImage{RemoteURL: item.URL, FileName: item.FileName}
-					if cfg.AutoDownload {
-						dlCtx, dlCancel := context.WithTimeout(context.Background(), 60*time.Second)
-						if item.URL != "" {
+					if item.URL != "" {
+						if cfg.AutoDownload {
+							dlCtx, dlCancel := context.WithTimeout(context.Background(), 60*time.Second)
 							if localName, dlErr := s.client.DownloadImage(dlCtx, item.URL, s.store.ImagesDir(), res.TaskID, iIdx, item.FileName); dlErr == nil {
 								saved.LocalFile = localName
 							}
-						} else if item.B64JSON != "" {
-							if localName, b64Err := SaveBase64Image(item.B64JSON, s.store.ImagesDir(), res.TaskID, iIdx); b64Err == nil {
-								saved.LocalFile = localName
-							}
+							dlCancel()
 						}
-						dlCancel()
+					} else if item.B64JSON != "" {
+						// Inline base64 has no URL to fetch later and a sync_ id cannot be polled again,
+						// so it is always saved, whatever the auto-download setting.
+						if localName, b64Err := SaveBase64Image(item.B64JSON, s.store.ImagesDir(), res.TaskID, iIdx); b64Err == nil {
+							saved.LocalFile = localName
+						} else if logger != nil {
+							logger.Error("server", "保存同步返回的 Base64 图片失败", map[string]any{
+								"task_id": res.TaskID,
+								"index":   iIdx,
+								"error":   b64Err.Error(),
+							}, "")
+						}
 					}
 					if saved.LocalFile != "" {
 						w, h, sz := InspectImageFileMetadata(filepath.Join(s.store.ImagesDir(), filepath.Base(saved.LocalFile)))

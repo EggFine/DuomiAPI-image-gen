@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -1554,25 +1555,32 @@ func isTransientSubmitFailure(statusCode int, err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
-	if statusCode == http.StatusTooManyRequests ||
-		statusCode == http.StatusBadGateway ||
-		statusCode == http.StatusServiceUnavailable ||
-		statusCode == http.StatusGatewayTimeout {
+	// Resending a create-task POST is only safe when upstream provably did not accept it, otherwise the
+	// same paid task is created twice. 429 and 503 are explicit refusals. 502/504 come from a gateway that
+	// may already have forwarded (and billed) the task, so they are never resent.
+	if statusCode == http.StatusTooManyRequests || statusCode == http.StatusServiceUnavailable {
 		return true
 	}
-	// Network-level dial/EOF/reset before server accepted request
 	if statusCode == 0 {
-		lower := strings.ToLower(err.Error())
-		if strings.Contains(lower, "eof") ||
-			strings.Contains(lower, "connection reset") ||
-			strings.Contains(lower, "broken pipe") ||
-			strings.Contains(lower, "timeout") ||
-			strings.Contains(lower, "tls handshake") ||
-			strings.Contains(lower, "no such host") {
-			return true
-		}
+		return isPreSendNetworkError(err)
 	}
 	return false
+}
+
+// isPreSendNetworkError reports network failures that happen before any request byte reaches the server:
+// DNS lookup, dial / connection refused, proxy connect and TLS handshake. Header timeouts, EOF, resets or
+// broken pipes after the request was written are ambiguous (upstream may already hold the task), so they
+// do not count.
+func isPreSendNetworkError(err error) bool {
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && (opErr.Op == "dial" || opErr.Op == "proxyconnect") {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "tls handshake")
 }
 
 func shouldAttemptCompatFallback(statusCode int, rawStr string) bool {
@@ -1829,6 +1837,23 @@ func (c *DuomiClient) CreateTaskDetailed(ctx context.Context, baseURL, apiKey st
 	return out, err
 }
 
+// maxAPIResponseBytes caps create-task and task-query response bodies. They can carry several inline
+// b64_json images (one 4K PNG is already 20-30MB of base64), so the cap is generous.
+const maxAPIResponseBytes = 256 << 20
+
+// readBodyCapped reads at most limit bytes and fails, rather than silently truncating, when the body is
+// larger: a cut-off body would only surface later as a confusing JSON parse error.
+func readBodyCapped(r io.Reader, limit int64) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, fmt.Errorf("响应体超过 %d MB 上限", limit>>20)
+	}
+	return b, nil
+}
+
 func (c *DuomiClient) doPostCreateTaskWithRetry(ctx context.Context, endpoint, apiKey string, payload map[string]any) (string, []TaskImageItem, string, int, error) {
 	logger := c.getLogger()
 	delays := []time.Duration{600 * time.Millisecond, 1500 * time.Millisecond}
@@ -1897,7 +1922,7 @@ func (c *DuomiClient) doPostCreateTask(ctx context.Context, endpoint, apiKey str
 	}
 	defer resp.Body.Close()
 
-	rawBytes, err := io.ReadAll(io.LimitReader(resp.Body, 20<<20))
+	rawBytes, err := readBodyCapped(resp.Body, maxAPIResponseBytes)
 	if err != nil {
 		return "", nil, "", resp.StatusCode, fmt.Errorf("读取响应失败: %w", err)
 	}
@@ -1944,7 +1969,8 @@ func (c *DuomiClient) doPostCreateTask(ctx context.Context, endpoint, apiKey str
 	}
 
 	if taskID == "" && len(inlineImgs) > 0 {
-		taskID = fmt.Sprintf("sync_%d", time.Now().UnixNano())
+		// The sequence keeps concurrent slots apart even where the wall clock is coarse (e.g. Windows).
+		taskID = fmt.Sprintf("sync_%d_%d", time.Now().UnixNano(), syncTaskSeq.Add(1))
 	}
 
 	if taskID == "" {
@@ -2084,7 +2110,7 @@ func (c *DuomiClient) GetTask(ctx context.Context, baseURL, apiKey, taskID strin
 	}
 	defer resp.Body.Close()
 
-	rawBytes, err := io.ReadAll(io.LimitReader(resp.Body, 25<<20))
+	rawBytes, err := readBodyCapped(resp.Body, maxAPIResponseBytes)
 	if err != nil {
 		return nil, "", fmt.Errorf("读取任务响应失败: %w", err)
 	}
@@ -2168,10 +2194,7 @@ func (c *DuomiClient) DownloadImage(ctx context.Context, remoteURL, imagesDir, t
 		}
 
 		ext := detectImageExt(remoteURL, suggestedName, ct)
-		shortID := sanitizeFilename(taskID)
-		if len(shortID) > 12 {
-			shortID = shortID[:12]
-		}
+		shortID := localFileTag(taskID)
 		timestamp := time.Now().Format("20060102_150405")
 		localFile := fmt.Sprintf("%s_%s_%d%s", timestamp, shortID, index+1, ext)
 		fullPath := filepath.Join(imagesDir, localFile)
@@ -2244,10 +2267,7 @@ func SaveBase64Image(b64Data, imagesDir, taskID string, index int) (string, erro
 		return "", fmt.Errorf("解码 base64 图片失败: %w", err)
 	}
 
-	shortID := sanitizeFilename(taskID)
-	if len(shortID) > 12 {
-		shortID = shortID[:12]
-	}
+	shortID := localFileTag(taskID)
 	timestamp := time.Now().Format("20060102_150405")
 	localFile := fmt.Sprintf("%s_%s_%d%s", timestamp, shortID, index+1, ext)
 	fullPath := filepath.Join(imagesDir, localFile)
@@ -2313,6 +2333,21 @@ func detectImageExt(remoteURL, suggestedName, contentType string) string {
 	default:
 		return ".png"
 	}
+}
+
+// syncTaskSeq numbers synthetic ids for synchronous (inline image) responses, which carry no task id.
+var syncTaskSeq atomic.Uint64
+
+// localFileTag shortens a task id for local image file names while keeping it unique per id. Ids longer
+// than 12 characters keep a 4-character readable prefix plus 8 hex characters of the full id's SHA-256, so
+// ids that share a long prefix (time-ordered upstream ids, synthetic sync_ ids) no longer map to one file.
+func localFileTag(taskID string) string {
+	clean := sanitizeFilename(taskID)
+	if len(clean) <= 12 {
+		return clean
+	}
+	sum := sha256.Sum256([]byte(taskID))
+	return clean[:4] + hex.EncodeToString(sum[:4])
 }
 
 func sanitizeFilename(s string) string {
