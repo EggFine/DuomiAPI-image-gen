@@ -1,5 +1,6 @@
 import { reportClientLog } from "@/lib/logger"
 import type {
+  AnalyticsSummary,
   DiskUsageStats,
   ImageHostProvider,
   LogsResponse,
@@ -177,6 +178,12 @@ export async function fetchRecordsPage(
     queryStr ? `/api/records?${queryStr}` : "/api/records",
     { signal }
   )
+}
+
+export async function fetchAnalyticsSummary(
+  signal?: AbortSignal
+): Promise<AnalyticsSummary> {
+  return apiFetch<AnalyticsSummary>("/api/analytics", { signal })
 }
 
 export async function fetchRecordDetail(

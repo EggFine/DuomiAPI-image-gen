@@ -94,6 +94,8 @@ export interface ServerInfoResponse {
   builtin_templates: PromptTemplate[]
   image_hosts: ImageHostInfo[]
   models: ModelInfo[]
+  /** Last records.json write failure; empty when records are safely on disk. */
+  persist_error?: string
 }
 
 export interface AppConfig {
@@ -194,6 +196,26 @@ export interface RecordsPageResponse {
   counts: RecordCounts
   distinct_models: string[]
   disk_stats?: DiskUsageStats
+}
+
+export interface ModelUsageStat {
+  model: string
+  count: number
+  succeeded: number
+  avg_sec: number
+}
+
+/** Whole-history figures from /api/analytics, independent of the gallery filter and pagination. */
+export interface AnalyticsSummary {
+  total: number
+  active: TaskRecord[]
+  recent: TaskRecord[]
+  succeeded_count: number
+  failed_count: number
+  avg_sec: number
+  success_rate: number
+  estimated_cost_rmb: number
+  model_rows: ModelUsageStat[]
 }
 
 export interface LogEntry {

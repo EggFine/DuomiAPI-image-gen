@@ -48,6 +48,9 @@ type AppServer struct {
 
 	sseMu      sync.Mutex
 	sseClients map[chan []byte]struct{}
+
+	shutdownOnce sync.Once
+	shutdownCh   chan struct{} // closed by BeginShutdown; ends SSE streams so the HTTP server can stop
 }
 
 func NewAppServer(store *Store, client *DuomiClient) *AppServer {
@@ -83,6 +86,13 @@ func NewAppServerWithLogger(store *Store, client *DuomiClient, logger *AppLogger
 		cancelFuncs: make(map[string]context.CancelFunc),
 		taskLocks:   make(map[string]*sync.Mutex),
 		sseClients:  make(map[chan []byte]struct{}),
+		shutdownCh:  make(chan struct{}),
+	}
+	if store != nil {
+		// Warn open pages when records.json cannot be written: changes then live only in memory.
+		store.SetPersistErrorHook(func(errMsg string) {
+			s.broadcastSSE("storage_status", map[string]any{"persist_error": errMsg})
+		})
 	}
 	s.ResumePendingTasks()
 	return s
@@ -151,6 +161,53 @@ func (s *AppServer) broadcastSSE(eventType string, payload any) {
 			// Drop slow client message rather than blocking
 		}
 	}
+}
+
+// BeginShutdown ends open SSE streams so http.Server.Shutdown can wait for the remaining requests.
+func (s *AppServer) BeginShutdown() {
+	s.shutdownOnce.Do(func() {
+		if s.shutdownCh != nil {
+			close(s.shutdownCh)
+		}
+	})
+}
+
+// SaveInlineImages stores the images of a synchronous create-task response, which has no task to poll.
+// URL images are downloaded only when download is true; base64 images are always saved because they have
+// no URL to show or fetch later.
+func (s *AppServer) SaveInlineImages(taskID string, items []TaskImageItem, download bool) []SavedImage {
+	logger := s.getLogger()
+	savedImgs := make([]SavedImage, 0, len(items))
+	for idx, item := range items {
+		saved := SavedImage{RemoteURL: item.URL, FileName: item.FileName}
+		var saveErr error
+		if item.URL != "" {
+			if download {
+				dlCtx, dlCancel := context.WithTimeout(context.Background(), 60*time.Second)
+				saved.LocalFile, saveErr = s.client.DownloadImage(dlCtx, item.URL, s.store.ImagesDir(), taskID, idx, item.FileName)
+				dlCancel()
+			}
+		} else if item.B64JSON != "" {
+			saved.LocalFile, saveErr = SaveBase64Image(item.B64JSON, s.store.ImagesDir(), taskID, idx)
+		}
+		if saveErr != nil && logger != nil {
+			logger.Error("server", "保存同步返回的图片失败", map[string]any{
+				"task_id": taskID,
+				"index":   idx,
+				"error":   saveErr.Error(),
+			}, "")
+		}
+		if saved.LocalFile != "" {
+			w, h, sz := InspectImageFileMetadata(filepath.Join(s.store.ImagesDir(), filepath.Base(saved.LocalFile)))
+			saved.Width, saved.Height, saved.SizeBytes = w, h, sz
+			if tc := s.getThumbs(); tc != nil {
+				tc.PrewarmAsync(filepath.Base(saved.LocalFile))
+			}
+		}
+		savedImgs = append(savedImgs, saved)
+	}
+	s.store.InvalidateDiskStats()
+	return savedImgs
 }
 
 // ResumePendingTasks restarts background polling for recent unfinished tasks.
@@ -375,7 +432,7 @@ func (s *AppServer) syncTaskOnceInternal(ctx context.Context, taskID string, dow
 
 	// If succeeded, perform image downloads OUTSIDE store mutex to prevent blocking other readers/writers
 	var downloadedImages []SavedImage
-	downloadedNewFile := false
+	var newFiles []string // files written by this sync: removed again if the record was deleted meanwhile
 	if state == "succeeded" {
 		existingMap := make(map[string]SavedImage)
 		if existing != nil {
@@ -412,7 +469,7 @@ func (s *AppServer) syncTaskOnceInternal(ctx context.Context, taskID string, dow
 						localName, dlErr := s.client.DownloadImage(ctx, item.URL, s.store.ImagesDir(), taskID, idx, item.FileName)
 						if dlErr == nil {
 							saved.LocalFile = localName
-							downloadedNewFile = true
+							newFiles = append(newFiles, localName)
 						} else {
 							log.Printf("[WARN] 下载任务 %s 图片失败: %v", taskID, dlErr)
 						}
@@ -423,7 +480,7 @@ func (s *AppServer) syncTaskOnceInternal(ctx context.Context, taskID string, dow
 					localName, b64Err := SaveBase64Image(item.B64JSON, s.store.ImagesDir(), taskID, idx)
 					if b64Err == nil {
 						saved.LocalFile = localName
-						downloadedNewFile = true
+						newFiles = append(newFiles, localName)
 					} else {
 						log.Printf("[WARN] 保存任务 %s 的 Base64 图片失败: %v", taskID, b64Err)
 					}
@@ -437,13 +494,10 @@ func (s *AppServer) syncTaskOnceInternal(ctx context.Context, taskID string, dow
 					saved.Height = h
 					saved.SizeBytes = sz
 				}
-				if tc := s.getThumbs(); tc != nil {
-					tc.PrewarmAsync(filepath.Base(saved.LocalFile))
-				}
 			}
 			downloadedImages = append(downloadedImages, saved)
 		}
-		if downloadedNewFile {
+		if len(newFiles) > 0 {
 			s.store.InvalidateDiskStats()
 		}
 	}
@@ -483,13 +537,7 @@ func (s *AppServer) syncTaskOnceInternal(ctx context.Context, taskID string, dow
 
 		case "error", "failed":
 			terminal = true
-			errMsg := resp.Message
-			if errMsg == "" {
-				errMsg = resp.Reason
-			}
-			if errMsg == "" && resp.Data.Description != "" {
-				errMsg = resp.Data.Description
-			}
+			errMsg := TaskFailureText(resp.Reason, resp.Message, resp.Data.Description)
 			if errMsg == "" {
 				errMsg = "生成失败，请查看原始响应详情"
 			}
@@ -515,7 +563,23 @@ func (s *AppServer) syncTaskOnceInternal(ctx context.Context, taskID string, dow
 	})
 
 	if !stillExists {
+		// The record was deleted while its images were downloading: nothing points at these files now.
+		for _, name := range newFiles {
+			base := filepath.Base(name)
+			_ = os.Remove(filepath.Join(s.store.ImagesDir(), base))
+			RemoveThumbnailsForRelPath(s.store.ThumbsDir(), base)
+		}
+		if len(newFiles) > 0 {
+			s.store.InvalidateDiskStats()
+		}
 		return nil, true, nil
+	}
+	if tc := s.getThumbs(); tc != nil {
+		for _, img := range downloadedImages {
+			if img.LocalFile != "" {
+				tc.PrewarmAsync(filepath.Base(img.LocalFile))
+			}
+		}
 	}
 
 	if changed && updated != nil {
@@ -578,6 +642,7 @@ func (s *AppServer) Handler() http.Handler {
 	mux.HandleFunc("/api/config/test", s.handleTestConfig)
 	mux.HandleFunc("/api/records", s.handleRecords)
 	mux.HandleFunc("/api/records/detail", s.handleRecordDetail)
+	mux.HandleFunc("/api/analytics", s.handleAnalytics)
 	mux.HandleFunc("/api/records/star", s.handleStarRecord)
 	mux.HandleFunc("/api/records/organize", s.handleOrganizeRecords)
 	mux.HandleFunc("/api/records/cancel", s.handleCancelRecord)
@@ -640,8 +705,9 @@ func (s *AppServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 	initMsg, _ := json.Marshal(sseEvent{
 		Type: "connected",
 		Payload: map[string]any{
-			"ts":         time.Now().Unix(),
-			"disk_stats": s.store.DiskStats(),
+			"ts":            time.Now().Unix(),
+			"disk_stats":    s.store.DiskStats(),
+			"persist_error": s.store.PersistError(),
 		},
 	})
 	fmt.Fprintf(w, "data: %s\n\n", initMsg)
@@ -653,6 +719,8 @@ func (s *AppServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-s.shutdownCh:
 			return
 		case msg := <-ch:
 			fmt.Fprintf(w, "data: %s\n\n", msg)
@@ -678,6 +746,7 @@ func (s *AppServer) handleInfo(w http.ResponseWriter, r *http.Request) {
 		"logs_dir":          s.store.LogsDir(),
 		"has_key":           strings.TrimSpace(cfg.APIKey) != "",
 		"disk_stats":        s.store.DiskStats(),
+		"persist_error":     s.store.PersistError(),
 		"ratio_presets":     GetRatioPresets(),
 		"builtin_templates": DefaultBuiltInTemplates(),
 		"image_hosts": []map[string]string{
@@ -858,6 +927,16 @@ func (s *AppServer) handleRecords(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleRecordDetail returns the full TaskRecord including raw_response on demand (for Lightbox inspection).
+// handleAnalytics serves figures over the whole history for the analytics view, which must not depend on
+// the gallery's current filter or on how many pages the client has loaded.
+func (s *AppServer) handleAnalytics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "仅支持 GET")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.store.AnalyticsSummary())
+}
+
 func (s *AppServer) handleRecordDetail(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeJSONError(w, http.StatusMethodNotAllowed, "仅支持 GET")
@@ -1572,43 +1651,9 @@ func (s *AppServer) handleGenerate(w http.ResponseWriter, r *http.Request) {
 
 			// Handle rare synchronous response with inline images gracefully
 			if len(res.InlineImages) > 0 {
-				var savedImgs []SavedImage
-				for iIdx, item := range res.InlineImages {
-					saved := SavedImage{RemoteURL: item.URL, FileName: item.FileName}
-					if item.URL != "" {
-						if cfg.AutoDownload {
-							dlCtx, dlCancel := context.WithTimeout(context.Background(), 60*time.Second)
-							if localName, dlErr := s.client.DownloadImage(dlCtx, item.URL, s.store.ImagesDir(), res.TaskID, iIdx, item.FileName); dlErr == nil {
-								saved.LocalFile = localName
-							}
-							dlCancel()
-						}
-					} else if item.B64JSON != "" {
-						// Inline base64 has no URL to fetch later and a sync_ id cannot be polled again,
-						// so it is always saved, whatever the auto-download setting.
-						if localName, b64Err := SaveBase64Image(item.B64JSON, s.store.ImagesDir(), res.TaskID, iIdx); b64Err == nil {
-							saved.LocalFile = localName
-						} else if logger != nil {
-							logger.Error("server", "保存同步返回的 Base64 图片失败", map[string]any{
-								"task_id": res.TaskID,
-								"index":   iIdx,
-								"error":   b64Err.Error(),
-							}, "")
-						}
-					}
-					if saved.LocalFile != "" {
-						w, h, sz := InspectImageFileMetadata(filepath.Join(s.store.ImagesDir(), filepath.Base(saved.LocalFile)))
-						saved.Width, saved.Height, saved.SizeBytes = w, h, sz
-						if tc := s.getThumbs(); tc != nil {
-							tc.PrewarmAsync(filepath.Base(saved.LocalFile))
-						}
-					}
-					savedImgs = append(savedImgs, saved)
-				}
 				rec.State = "succeeded"
 				rec.Progress = 100
-				rec.Images = savedImgs
-				s.store.InvalidateDiskStats()
+				rec.Images = s.SaveInlineImages(res.TaskID, res.InlineImages, cfg.AutoDownload)
 			}
 
 			if saveErr := s.store.UpsertRecord(rec); saveErr != nil {

@@ -133,7 +133,9 @@ func main() {
 			submitOnly: *submitOnlyFlag,
 			queryID:    *queryTaskFlag,
 		})
-		_ = store.Flush()
+		if err := store.Flush(); err != nil {
+			fmt.Fprintf(os.Stderr, "⚠️ 保存任务记录失败: %v\n", err)
+		}
 		return
 	}
 
@@ -147,15 +149,15 @@ func main() {
 	webURL := fmt.Sprintf("http://%s", actualAddr)
 	if appLogger != nil {
 		appLogger.Info("server", "启动 DuomiAPI Image Studio 本地服务", map[string]any{
-			"version":   AppVersion,
-			"url":       webURL,
-			"data_dir":  store.BaseDir(),
-			"logs_dir":  store.LogsDir(),
-			"platform":  runtime.GOOS + "/" + runtime.GOARCH,
-			"has_key":   strings.TrimSpace(cfg.APIKey) != "",
-			"base_url":  cfg.BaseURL,
-			"ref_mode":  cfg.RefImageMode,
-			"imghost":   cfg.ImageHostProvider,
+			"version":  AppVersion,
+			"url":      webURL,
+			"data_dir": store.BaseDir(),
+			"logs_dir": store.LogsDir(),
+			"platform": runtime.GOOS + "/" + runtime.GOARCH,
+			"has_key":  strings.TrimSpace(cfg.APIKey) != "",
+			"base_url": cfg.BaseURL,
+			"ref_mode": cfg.RefImageMode,
+			"imghost":  cfg.ImageHostProvider,
 		})
 	}
 
@@ -185,19 +187,32 @@ func main() {
 		Handler:           appServer.Handler(),
 		ReadHeaderTimeout: 30 * time.Second,
 	}
+	// Long-lived SSE streams would otherwise hold Shutdown open until its deadline.
+	httpSrv.RegisterOnShutdown(appServer.BeginShutdown)
 
 	sigCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSig()
 
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-sigCtx.Done()
+		// Restore default signal handling so a second Ctrl+C exits at once.
+		stopSig()
+		fmt.Println("  ⏳ 正在等待进行中的请求完成并落盘（再按一次 Ctrl+C 可强制退出）...")
 		if appLogger != nil {
 			appLogger.Info("server", "收到退出信号，正在落盘 records.json 并优雅停止服务...", nil)
 		}
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = httpSrv.Shutdown(shutCtx)
+		// Generous grace period: an in-flight /api/generate may already have created billed upstream tasks
+		// whose records still have to be written.
+		shutCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		if err := httpSrv.Shutdown(shutCtx); err != nil && appLogger != nil {
+			appLogger.Warn("server", "等待进行中的请求超时，强制停止服务", map[string]any{"error": err.Error()})
+		}
 		cancel()
-		_ = store.Flush()
+		if err := store.Flush(); err != nil {
+			fmt.Fprintf(os.Stderr, "⚠️ 保存任务记录失败: %v\n", err)
+		}
 	}()
 
 	if err := httpSrv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -206,6 +221,9 @@ func main() {
 		}
 		log.Fatalf("❌ 服务异常退出: %v", err)
 	}
+	// Serve returns as soon as Shutdown starts: wait for in-flight handlers and the flush before the
+	// deferred store.Close and logger Close run.
+	<-shutdownDone
 }
 
 type cliOptions struct {
@@ -244,12 +262,13 @@ func normalizeCLIRefMode(m string, fallback string) string {
 func runCLI(store *Store, client *DuomiClient, appLogger *AppLogger, cfg AppConfig, opts cliOptions) {
 	if strings.TrimSpace(cfg.APIKey) == "" {
 		fmt.Fprintln(os.Stderr, "❌ 错误: 未提供 API Key。请通过 -key <密钥> 传入、设置环境变量 DUOMI_API_KEY，或在 duomi_data/config.json 中配置。")
-		os.Exit(1)
+		exitCLI(store, 1)
 	}
 
 	appServer := NewAppServerWithLogger(store, client, appLogger)
 
 	var taskIDs []string
+	var syncDone []*TaskRecord // records whose images came back inline: nothing left to poll
 	if strings.TrimSpace(opts.queryID) != "" {
 		taskIDs = append(taskIDs, strings.TrimSpace(opts.queryID))
 		fmt.Fprintf(os.Stderr, "🔍 正在查询并轮询任务 ID: %s ...\n", taskIDs[0])
@@ -259,13 +278,13 @@ func runCLI(store *Store, client *DuomiClient, appLogger *AppLogger, cfg AppConf
 			data, err := os.ReadFile(opts.promptFile)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "❌ 读取 prompt 文件失败: %v\n", err)
-				os.Exit(1)
+				exitCLI(store, 1)
 			}
 			prompt = strings.TrimSpace(string(data))
 		}
 		if prompt == "" {
 			fmt.Fprintln(os.Stderr, "❌ 错误: prompt 不能为空")
-			os.Exit(1)
+			exitCLI(store, 1)
 		}
 
 		model := strings.TrimSpace(opts.model)
@@ -277,7 +296,7 @@ func runCLI(store *Store, client *DuomiClient, appLogger *AppLogger, cfg AppConf
 			resolved, err := ResolveRatioPreset(opts.ratio, opts.tier)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "❌ %v\n", err)
-				os.Exit(1)
+				exitCLI(store, 1)
 			}
 			size = resolved
 		}
@@ -309,7 +328,7 @@ func runCLI(store *Store, client *DuomiClient, appLogger *AppLogger, cfg AppConf
 			rawData, readErr := os.ReadFile(trimmed)
 			if readErr != nil {
 				fmt.Fprintf(os.Stderr, "❌ 读取参考图失败 (%s): %v\n", trimmed, readErr)
-				os.Exit(1)
+				exitCLI(store, 1)
 			}
 			ext := filepath.Ext(trimmed)
 			localRef, _ := store.SaveRefImageBytes(rawData, ext)
@@ -319,7 +338,7 @@ func runCLI(store *Store, client *DuomiClient, appLogger *AppLogger, cfg AppConf
 				uri, outSz, _, _, cErr := CompressImageBytesToBase64(rawData, cfg.CompressMaxDim, cfg.CompressQuality)
 				if cErr != nil {
 					fmt.Fprintf(os.Stderr, "❌ 压缩参考图失败: %v\n", cErr)
-					os.Exit(1)
+					exitCLI(store, 1)
 				}
 				encodedImages = append(encodedImages, uri)
 				previews = append(previews, "/images/"+localRef)
@@ -344,7 +363,7 @@ func runCLI(store *Store, client *DuomiClient, appLogger *AppLogger, cfg AppConf
 				upCancel()
 				if upErr != nil {
 					fmt.Fprintf(os.Stderr, "❌ %v\n💡 提示: 可添加参数 -ref-mode compress-base64 改用本地压缩 Base64 模式\n", upErr)
-					os.Exit(1)
+					exitCLI(store, 1)
 				}
 				fmt.Fprintf(os.Stderr, "✅ 图床上传成功 (%s): %s\n", provider, pubURL)
 				encodedImages = append(encodedImages, pubURL)
@@ -417,12 +436,25 @@ func runCLI(store *Store, client *DuomiClient, appLogger *AppLogger, cfg AppConf
 					UpdateTime:  now,
 					RawResponse: res.RawResponse,
 				}
+				// A synchronous response already carries the images and its sync_ id cannot be polled.
+				if len(res.InlineImages) > 0 {
+					rec.State = "succeeded"
+					rec.Progress = 100
+					rec.Images = appServer.SaveInlineImages(res.TaskID, res.InlineImages, true)
+				}
 				_ = store.UpsertRecord(rec)
 				mu.Lock()
 				created = append(created, rec)
-				taskIDs = append(taskIDs, res.TaskID)
+				if rec.State == "succeeded" {
+					syncDone = append(syncDone, rec)
+				} else {
+					taskIDs = append(taskIDs, res.TaskID)
+				}
 				mu.Unlock()
 				fmt.Fprintf(os.Stderr, "✅ 任务已创建，Task ID: %s\n", res.TaskID)
+				if rec.State == "succeeded" {
+					fmt.Fprintf(os.Stderr, "🎉 [%s] 上游已同步返回图片，已保存到 %s\n", res.TaskID[:minInt(8, len(res.TaskID))], store.ImagesDir())
+				}
 				if res.WarningMsg != "" {
 					fmt.Fprintf(os.Stderr, "   ⚠️ %s\n", res.WarningMsg)
 				}
@@ -430,8 +462,8 @@ func runCLI(store *Store, client *DuomiClient, appLogger *AppLogger, cfg AppConf
 		}
 		wg.Wait()
 
-		if len(taskIDs) == 0 {
-			os.Exit(1)
+		if len(taskIDs) == 0 && len(syncDone) == 0 {
+			exitCLI(store, 1)
 		}
 		if opts.submitOnly {
 			out, _ := json.MarshalIndent(created, "", "  ")
@@ -454,7 +486,7 @@ func runCLI(store *Store, client *DuomiClient, appLogger *AppLogger, cfg AppConf
 		pendingSet[id] = true
 	}
 
-	var finalRecords []*TaskRecord
+	finalRecords := append([]*TaskRecord(nil), syncDone...)
 	for len(pendingSet) > 0 {
 		for id := range pendingSet {
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -479,13 +511,22 @@ func runCLI(store *Store, client *DuomiClient, appLogger *AppLogger, cfg AppConf
 		}
 		if time.Now().After(deadline) {
 			fmt.Fprintf(os.Stderr, "⏰ 轮询超时 (%ds)\n", int(timeout.Seconds()))
-			os.Exit(1)
+			exitCLI(store, 1)
 		}
 		time.Sleep(interval)
 	}
 
 	out, _ := json.MarshalIndent(finalRecords, "", "  ")
 	fmt.Println(string(out))
+}
+
+// exitCLI writes pending record changes before exiting. Record saves are debounced and os.Exit skips the
+// deferred store.Close, so without this the last updates (e.g. a task that just succeeded) are lost.
+func exitCLI(store *Store, code int) {
+	if err := store.Close(); err != nil {
+		fmt.Fprintf(os.Stderr, "⚠️ 保存任务记录失败: %v\n", err)
+	}
+	os.Exit(code)
 }
 
 func minInt(a, b int) int {

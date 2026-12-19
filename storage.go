@@ -9,6 +9,7 @@ import (
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -185,13 +186,18 @@ type Store struct {
 	logger     *AppLogger
 
 	// Async debounced persistence for records.json (eliminates high-frequency lock-holding disk writes)
-	dirty        bool
-	persistCh    chan struct{}
-	flushCh      chan chan error
-	stopCh       chan struct{}
-	persistDone  chan struct{}
-	closeOnce    sync.Once
-	writeMu      sync.Mutex
+	dirty       bool
+	persistCh   chan struct{}
+	flushCh     chan chan error
+	stopCh      chan struct{}
+	persistDone chan struct{}
+	closeOnce   sync.Once
+	writeMu     sync.Mutex
+
+	// Last records.json write failure ("" when healthy), guarded by mu. The hook is told whenever it changes,
+	// so the UI can warn that changes are only in memory and will be lost on restart.
+	persistErrMsg string
+	persistHook   func(errMsg string)
 
 	// Short-TTL cached disk stats to avoid walking NTFS/disk on every GET /api/records
 	statsMu        sync.Mutex
@@ -548,6 +554,10 @@ func (s *Store) GetConfig() AppConfig {
 }
 
 func (s *Store) SaveConfig(cfg AppConfig) error {
+	// Holding writeMu across the in-memory update and the file write keeps config.json in the same order
+	// as s.config: otherwise an older snapshot written last would survive the restart.
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	if cfg.PromptTemplates == nil && len(s.config.PromptTemplates) > 0 {
 		cfg.PromptTemplates = s.config.PromptTemplates
@@ -564,9 +574,7 @@ func (s *Store) SaveConfig(cfg AppConfig) error {
 	if logger != nil {
 		logger.RegisterSecrets(snapshot.APIKey, snapshot.CustomUploadAuthHeader)
 	}
-	s.writeMu.Lock()
 	err := writeJSONAtomic(s.configPath, snapshot)
-	s.writeMu.Unlock()
 	if err != nil && logger != nil {
 		logger.Error("storage", "保存 config.json 失败", map[string]any{"error": err.Error()}, "")
 	}
@@ -789,6 +797,110 @@ func sortTaskRecords(list []*TaskRecord) {
 		}
 		return list[i].CreateTime > list[j].CreateTime
 	})
+}
+
+// ModelUsageStat summarizes the records of one model for the analytics view.
+type ModelUsageStat struct {
+	Model     string `json:"model"`
+	Count     int    `json:"count"`
+	Succeeded int    `json:"succeeded"`
+	AvgSec    int    `json:"avg_sec"`
+}
+
+// AnalyticsSummary aggregates the whole history, independent of the gallery's filter and pagination.
+type AnalyticsSummary struct {
+	Total            int              `json:"total"`
+	Active           []*TaskRecord    `json:"active"`
+	Recent           []*TaskRecord    `json:"recent"`
+	SucceededCount   int              `json:"succeeded_count"`
+	FailedCount      int              `json:"failed_count"`
+	AvgSec           int              `json:"avg_sec"`
+	SuccessRate      int              `json:"success_rate"`
+	EstimatedCostRMB float64          `json:"estimated_cost_rmb"`
+	ModelRows        []ModelUsageStat `json:"model_rows"`
+}
+
+// analyticsRecentCount is how many of the latest records the analytics view lists.
+const analyticsRecentCount = 8
+
+// AnalyticsSummary computes queue, success-rate, duration, per-model and cost figures over every record.
+func (s *Store) AnalyticsSummary() AnalyticsSummary {
+	s.mu.RLock()
+	list := make([]*TaskRecord, 0, len(s.records))
+	for _, r := range s.records {
+		list = append(list, r)
+	}
+	sortTaskRecords(list)
+
+	type modelAcc struct {
+		count, succeeded int
+		totalMs          int64
+		samples          int
+	}
+	out := AnalyticsSummary{Total: len(list), Active: []*TaskRecord{}, Recent: []*TaskRecord{}, ModelRows: []ModelUsageStat{}}
+	byModel := map[string]*modelAcc{}
+	var totalMs int64
+	samples := 0
+	for i, r := range list {
+		if i < analyticsRecentCount {
+			out.Recent = append(out.Recent, SlimTaskRecord(r))
+		}
+		m := r.Model
+		if m == "" {
+			m = "unknown"
+		}
+		acc := byModel[m]
+		if acc == nil {
+			acc = &modelAcc{}
+			byModel[m] = acc
+		}
+		acc.count++
+		switch r.State {
+		case "pending", "running":
+			out.Active = append(out.Active, SlimTaskRecord(r))
+		case "succeeded":
+			out.SucceededCount++
+			acc.succeeded++
+			// Same rough price table as the UI: 2.6 models 0.06 元/次, others 0.08 元/次.
+			if strings.Contains(m, "2.6") {
+				out.EstimatedCostRMB += 0.06
+			} else {
+				out.EstimatedCostRMB += 0.08
+			}
+			if r.DurationMs > 0 {
+				totalMs += r.DurationMs
+				samples++
+				acc.totalMs += r.DurationMs
+				acc.samples++
+			}
+		case "error", "failed", "timeout":
+			out.FailedCount++
+		}
+	}
+	s.mu.RUnlock()
+
+	if samples > 0 {
+		out.AvgSec = int(math.Round(float64(totalMs) / float64(samples) / 1000))
+	}
+	out.SuccessRate = 100
+	if finished := out.SucceededCount + out.FailedCount; finished > 0 {
+		out.SuccessRate = int(math.Round(float64(out.SucceededCount) * 100 / float64(finished)))
+	}
+	out.EstimatedCostRMB = math.Round(out.EstimatedCostRMB*100) / 100
+	for m, acc := range byModel {
+		row := ModelUsageStat{Model: m, Count: acc.count, Succeeded: acc.succeeded}
+		if acc.samples > 0 {
+			row.AvgSec = int(math.Round(float64(acc.totalMs) / float64(acc.samples) / 1000))
+		}
+		out.ModelRows = append(out.ModelRows, row)
+	}
+	sort.Slice(out.ModelRows, func(i, j int) bool {
+		if out.ModelRows[i].Count == out.ModelRows[j].Count {
+			return out.ModelRows[i].Model < out.ModelRows[j].Model
+		}
+		return out.ModelRows[i].Count > out.ModelRows[j].Count
+	})
+	return out
 }
 
 // QueryRecords returns filtered, paginated, and slimmed task records alongside global filter counts.
@@ -1213,6 +1325,10 @@ func (s *Store) schedulePersistLocked() {
 	}
 }
 
+// persistRetryDelay is how long the persist loop waits before retrying a failed records.json write
+// (a variable so tests can shorten it).
+var persistRetryDelay = 5 * time.Second
+
 func (s *Store) persistLoop() {
 	defer close(s.persistDone)
 
@@ -1271,6 +1387,9 @@ func (s *Store) persistLoop() {
 				if l := s.getLogger(); l != nil {
 					l.Error("storage", "异步落盘 records.json 失败", map[string]any{"error": err.Error()}, "")
 				}
+				// Changes are still only in memory: try again without waiting for the next mutation.
+				timer = time.NewTimer(persistRetryDelay)
+				timerCh = timer.C
 			}
 
 		case reply := <-s.flushCh:
@@ -1331,6 +1450,7 @@ func (s *Store) flushRecordsToDisk() error {
 		s.mu.Lock()
 		s.dirty = true
 		s.mu.Unlock()
+		s.notePersistResult(err)
 		return err
 	}
 
@@ -1346,9 +1466,41 @@ func (s *Store) flushRecordsToDisk() error {
 		s.mu.Lock()
 		s.dirty = true
 		s.mu.Unlock()
+		s.notePersistResult(err)
 		return err
 	}
+	s.notePersistResult(nil)
 	return nil
+}
+
+// notePersistResult records the outcome of a records.json write and tells the hook when it changes.
+func (s *Store) notePersistResult(err error) {
+	msg := ""
+	if err != nil {
+		msg = err.Error()
+	}
+	s.mu.Lock()
+	changed := msg != s.persistErrMsg
+	s.persistErrMsg = msg
+	hook := s.persistHook
+	s.mu.Unlock()
+	if changed && hook != nil {
+		hook(msg)
+	}
+}
+
+// PersistError returns the last records.json write failure, or "" when records are safely on disk.
+func (s *Store) PersistError() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.persistErrMsg
+}
+
+// SetPersistErrorHook registers a callback for changes of PersistError ("" means writes recovered).
+func (s *Store) SetPersistErrorHook(fn func(errMsg string)) {
+	s.mu.Lock()
+	s.persistHook = fn
+	s.mu.Unlock()
 }
 
 func writeJSONAtomic(path string, v any) error {

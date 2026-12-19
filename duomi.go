@@ -582,6 +582,10 @@ func CompressImageBytesToBase64(data []byte, maxDim int, quality int) (dataURI s
 	if quality < 40 || quality > 98 {
 		quality = 85
 	}
+	if cfg, _, cfgErr := image.DecodeConfig(bytes.NewReader(data)); cfgErr == nil &&
+		int64(cfg.Width)*int64(cfg.Height) > maxDecodeSourcePixels {
+		return "", 0, 0, 0, fmt.Errorf("图片像素过大 (%dx%d)，请先缩小后再使用压缩 Base64 模式，或改用自动传图床", cfg.Width, cfg.Height)
+	}
 	src, _, decErr := image.Decode(bytes.NewReader(data))
 	if decErr != nil {
 		// If format is WebP or unsupported by Go stdlib decoder, return raw data URI gracefully
@@ -1324,6 +1328,40 @@ func extractAPIErrorText(obj map[string]any) string {
 	return ""
 }
 
+// isNonFailureText reports texts such as "success" that APIs put in msg/message fields of any reply.
+func isNonFailureText(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "success", "succeeded", "ok", "true", "成功", "请求成功", "操作成功", "查询成功":
+		return true
+	}
+	return false
+}
+
+// firstFailureText returns the first candidate that actually describes a failure.
+func firstFailureText(candidates ...string) string {
+	for _, c := range candidates {
+		if !isNonFailureText(c) {
+			return strings.TrimSpace(c)
+		}
+	}
+	return ""
+}
+
+// TaskFailureText builds the error shown for a failed task from its reason and message, most specific first.
+func TaskFailureText(reason, message, description string) string {
+	reason = firstFailureText(reason)
+	message = firstFailureText(message)
+	switch {
+	case reason != "" && message != "" && !strings.Contains(message, reason) && !strings.Contains(reason, message):
+		return reason + "（" + message + "）"
+	case reason != "" && len(reason) >= len(message):
+		return reason
+	case message != "":
+		return message
+	}
+	return firstFailureText(description)
+}
+
 func normalizeDuomiTaskState(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "succeeded", "success", "completed", "complete", "finished", "done":
@@ -1474,13 +1512,14 @@ func parseTaskQueryResponse(rawBytes []byte, fallbackTaskID string) (*TaskQueryR
 
 	// Unwrap {"code": 200, "data": {"id": ..., "state": ...}} envelope if outer object has no state/status
 	target := root
+	wrapped := false
 	if _, hasState := root["state"]; !hasState {
 		if _, hasStatus := root["status"]; !hasStatus {
 			if inner, ok := root["data"].(map[string]any); ok {
 				if _, innerState := inner["state"]; innerState {
-					target = inner
+					target, wrapped = inner, true
 				} else if _, innerStatus := inner["status"]; innerStatus {
-					target = inner
+					target, wrapped = inner, true
 				}
 			}
 		}
@@ -1509,30 +1548,21 @@ func parseTaskQueryResponse(rawBytes []byte, fallbackTaskID string) (*TaskQueryR
 	}
 	out.State = normalizeDuomiTaskState(rawState)
 
-	if out.Message == "" {
-		out.Message = anyToString(target["msg"])
-	}
-	if out.Reason == "" {
-		out.Reason = anyToString(target["fail_reason"])
-	}
-	if out.Message == "" {
-		out.Message = extractAPIErrorText(target)
-	}
-	if out.Message == "" && target != nil {
-		out.Message = extractAPIErrorText(root)
-	}
+	// "success"/"ok" texts describe the HTTP call, not the task, so they never count as a message.
+	out.Message = firstFailureText(out.Message, anyToString(target["msg"]), extractAPIErrorText(target))
+	out.Reason = firstFailureText(out.Reason, anyToString(target["fail_reason"]))
 
 	if dataVal, ok := target["data"]; ok && dataVal != nil {
 		out.Data.Images = extractTaskImageItems(dataVal)
 		if dm, ok := dataVal.(map[string]any); ok {
 			out.Data.Description = anyToString(dm["description"])
-			if out.Reason == "" {
-				out.Reason = anyToString(dm["fail_reason"])
-			}
-			if out.Message == "" {
-				out.Message = extractAPIErrorText(dm)
-			}
+			out.Reason = firstFailureText(out.Reason, anyToString(dm["fail_reason"]))
+			out.Message = firstFailureText(out.Message, extractAPIErrorText(dm))
 		}
+	}
+	// The outer envelope of a wrapped reply is consulted last: its msg usually reports the request itself.
+	if wrapped {
+		out.Message = firstFailureText(out.Message, extractAPIErrorText(root))
 	}
 	if len(out.Data.Images) == 0 {
 		out.Data.Images = extractTaskImageItems(target)

@@ -38,6 +38,7 @@ import {
   apiFetch,
   buildDeveloperPreview,
   convertCachedRefOnServer,
+  fetchAnalyticsSummary,
   fetchLogs,
   fetchRecordsPage,
   getThumbUrl,
@@ -49,6 +50,7 @@ import {
 } from "@/lib/studio-utils"
 import { cn } from "@/lib/utils"
 import type {
+  AnalyticsSummary,
   AppConfig,
   ComposerLayoutMode,
   DiskUsageStats,
@@ -275,6 +277,14 @@ export function App() {
       lastPage.has_more ? lastPage.next_offset : undefined,
     placeholderData: keepPreviousData,
     staleTime: 10_000,
+  })
+
+  // Whole-history figures for the analytics tab: `records` only holds the loaded, filtered gallery pages.
+  const analyticsQuery = useQuery<AnalyticsSummary>({
+    queryKey: ["studio-analytics"],
+    queryFn: ({ signal }) => fetchAnalyticsSummary(signal),
+    enabled: activeTab === "analytics",
+    staleTime: 5_000,
   })
 
   const info = infoQuery.data ?? null
@@ -666,6 +676,10 @@ export function App() {
         queryKey: ["studio-records"],
         refetchType: "active",
       })
+      void queryClient.invalidateQueries({
+        queryKey: ["studio-analytics"],
+        refetchType: "active",
+      })
     }, 900)
   }, [queryClient])
 
@@ -722,6 +736,8 @@ export function App() {
     (ids: string[]) => {
       if (!ids || ids.length === 0) return
       const delSet = new Set(ids)
+      // A deleted record must not linger in the lightbox through its fallback copy.
+      setLightboxRecordId((cur) => (cur && delSet.has(cur) ? null : cur))
       queryClient.setQueriesData<InfiniteData<RecordsPageResponse>>(
         { queryKey: ["studio-records"] },
         (old) => {
@@ -747,8 +763,24 @@ export function App() {
     await queryClient.invalidateQueries({ queryKey: ["studio-records"] })
   }, [queryClient])
 
+  // Last records.json write failure reported by the server ("" = healthy), to toast only on changes.
+  const persistErrorRef = useRef<string>("")
+
   // Real-Time Server-Sent Events (SSE) subscription patching TanStack Query cache surgically
   useEffect(() => {
+    const notifyPersistStatus = (errMsg: string) => {
+      const prev = persistErrorRef.current
+      persistErrorRef.current = errMsg
+      if (errMsg && errMsg !== prev) {
+        showToast(
+          `任务记录写入磁盘失败：${errMsg}。改动暂时只在内存中，重启前请检查磁盘空间或数据目录写权限`,
+          "error"
+        )
+      } else if (!errMsg && prev) {
+        showToast("任务记录已恢复正常写入磁盘", "success")
+      }
+    }
+
     let es: EventSource | null = null
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null
     let cancelled = false
@@ -762,6 +794,12 @@ export function App() {
       es.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data)
+          if (
+            (msg.type === "connected" || msg.type === "storage_status") &&
+            typeof msg.payload?.persist_error === "string"
+          ) {
+            notifyPersistStatus(msg.payload.persist_error)
+          }
           if (msg.type === "connected" && msg.payload?.disk_stats) {
             setDiskStatsOverride(msg.payload.disk_stats)
           } else if (msg.type === "record_updated" && msg.payload) {
@@ -805,6 +843,7 @@ export function App() {
     patchRecordsInCache,
     removeRecordsFromCache,
     scheduleSoftInvalidateRecords,
+    showToast,
   ])
 
   const activeCount = useMemo(() => {
@@ -1515,8 +1554,19 @@ export function App() {
       )
       setActiveProjectId((cur) => (cur === projId ? "" : cur))
       try {
-        const page = await fetchRecordsPage({ limit: 500, projectId: projId })
-        const affectedIds = (page.records || []).map((r) => r.id)
+        // Collect every record of the project: one page is capped at 500 by the server.
+        const affectedIds: string[] = []
+        let offset = 0
+        for (let guard = 0; guard < 1000; guard++) {
+          const page = await fetchRecordsPage({
+            limit: 500,
+            offset,
+            projectId: projId,
+          })
+          for (const r of page.records || []) affectedIds.push(r.id)
+          if (!page.has_more || !(page.next_offset > offset)) break
+          offset = page.next_offset
+        }
         if (affectedIds.length > 0) {
           const res = await organizeRecordsOnServer({
             ids: affectedIds,
@@ -1525,8 +1575,12 @@ export function App() {
           patchRecordsInCache(res.records)
           scheduleSoftInvalidateRecords()
         }
-      } catch {
-        // ignore cleanup error
+      } catch (err: any) {
+        showToast(
+          "画册已删除，但未能把其中的作品移回「未归档」: " + err.message,
+          "error"
+        )
+        return
       }
       showToast("已删除该画册分组（作品文件本身完好保留）", "info")
     },
@@ -2228,10 +2282,24 @@ export function App() {
     () => records.filter((r) => r.state === "succeeded" && r.images?.length),
     [records]
   )
-  const lightboxRecord = useMemo(
+  const liveLightboxRecord = useMemo(
     () => records.find((r) => r.id === lightboxRecordId) || null,
     [records, lightboxRecordId]
   )
+  // `records` is the filtered gallery: an edit made in the lightbox (unstar in the starred view, move to
+  // another project) drops the record at the next refetch. Keep showing its last copy instead of closing.
+  const [lightboxFallback, setLightboxFallback] = useState<TaskRecord | null>(
+    null
+  )
+  if (liveLightboxRecord && liveLightboxRecord !== lightboxFallback) {
+    // Adjusting state during render (no effect): React re-renders before committing.
+    setLightboxFallback(liveLightboxRecord)
+  }
+  const lightboxRecord =
+    liveLightboxRecord ??
+    (lightboxRecordId && lightboxFallback?.id === lightboxRecordId
+      ? lightboxFallback
+      : null)
   const lightboxSeqIdx = useMemo(
     () => succeededRecords.findIndex((r) => r.id === lightboxRecordId),
     [succeededRecords, lightboxRecordId]
@@ -2760,6 +2828,7 @@ export function App() {
           {activeTab === "analytics" && (
             <AnalyticsQueueView
               records={records}
+              summary={analyticsQuery.data ?? null}
               diskStats={diskStats}
               dataDir={info?.data_dir || "./duomi_data"}
               sseConnected={sseConnected}

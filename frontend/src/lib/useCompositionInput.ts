@@ -32,6 +32,9 @@ export function useCompositionInput(
   externalRevision?: number
 ) {
   const [localValue, setLocalValue] = useState<string>(externalValue)
+  // Bumped on every compositionend. The last composing input event usually already set the final
+  // value, so `localValue` alone does not change and layout that waited for composition never re-runs.
+  const [compositionEpoch, setCompositionEpoch] = useState<number>(0)
   const localValueRef = useRef<string>(externalValue)
   const composingRef = useRef<boolean>(false)
   const prevRevisionRef = useRef<number | undefined>(externalRevision)
@@ -71,6 +74,7 @@ export function useCompositionInput(
       const val = e.currentTarget.value
       localValueRef.current = val
       setLocalValue(val)
+      setCompositionEpoch((n) => n + 1)
       onCommitRef.current(val)
     },
     []
@@ -115,6 +119,7 @@ export function useCompositionInput(
     value: localValue,
     valueRef: localValueRef,
     composingRef,
+    compositionEpoch,
     handleChange,
     handleCompositionStart,
     handleCompositionEnd,

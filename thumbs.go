@@ -76,6 +76,10 @@ func thumbRelHash(relPath string) string {
 	return hex.EncodeToString(sum[:])[:16]
 }
 
+// maxDecodeSourcePixels caps the images fully decoded in memory for thumbnails or Base64 compression
+// (width*height*4..8 bytes each). 50MP covers 48MP phone photos; generated images are at most ~8.3MP.
+const maxDecodeSourcePixels = 50_000_000
+
 // EnsureThumbnail returns the local path to a lightweight thumbnail for relPath (under imagesDir).
 // If the source format cannot be decoded (e.g. WebP) or is already compact, it returns the original path.
 func (tc *ThumbnailCache) EnsureThumbnail(relPath string, requestedWidth int) (servedPath string, isThumb bool, err error) {
@@ -111,12 +115,25 @@ func (tc *ThumbnailCache) EnsureThumbnail(relPath string, requestedWidth int) (s
 	tc.sem <- struct{}{}
 	defer func() { <-tc.sem }()
 
-	// Quick header check: if already tiny and within target width, serve original directly
+	// Header check before decoding: serve the original when it is already tiny, cannot be decoded, or is
+	// so large that a full decode (width*height*4..8 bytes, up to 4 at once) could exhaust memory.
 	if f, openErr := os.Open(fullSrc); openErr == nil {
 		cfg, _, cfgErr := image.DecodeConfig(f)
 		_ = f.Close()
-		if cfgErr == nil && cfg.Width > 0 && cfg.Height > 0 &&
-			cfg.Width <= bucket && cfg.Height <= bucket*2 && srcInfo.Size() <= 160*1024 {
+		if cfgErr != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+			return fullSrc, false, nil
+		}
+		if cfg.Width <= bucket && cfg.Height <= bucket*2 && srcInfo.Size() <= 160*1024 {
+			return fullSrc, false, nil
+		}
+		if int64(cfg.Width)*int64(cfg.Height) > maxDecodeSourcePixels {
+			if tc.logger != nil {
+				tc.logger.Warn("thumb", "原图像素过大，跳过缩略图解码并回退原图", map[string]any{
+					"rel":    relPath,
+					"width":  cfg.Width,
+					"height": cfg.Height,
+				})
+			}
 			return fullSrc, false, nil
 		}
 	}

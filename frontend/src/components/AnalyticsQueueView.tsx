@@ -28,10 +28,13 @@ import {
   formatUnixTime,
 } from "@/lib/studio-utils"
 import { cn } from "@/lib/utils"
-import type { DiskUsageStats, TaskRecord } from "@/types"
+import type { AnalyticsSummary, DiskUsageStats, TaskRecord } from "@/types"
 
 interface AnalyticsQueueViewProps {
+  /** Loaded gallery records: used for live SSE progress and as a fallback until `summary` arrives. */
   records: TaskRecord[]
+  /** Whole-history figures from the server, independent of the gallery filter and pagination. */
+  summary: AnalyticsSummary | null
   diskStats: DiskUsageStats | null
   dataDir: string
   sseConnected: boolean
@@ -47,8 +50,12 @@ interface AnalyticsQueueViewProps {
   onToast: (msg: string, type?: "info" | "success" | "error") => void
 }
 
+const isActiveState = (state: string) =>
+  state === "pending" || state === "running"
+
 export const AnalyticsQueueView: React.FC<AnalyticsQueueViewProps> = ({
   records,
+  summary,
   diskStats,
   dataDir,
   sseConnected,
@@ -69,6 +76,35 @@ export const AnalyticsQueueView: React.FC<AnalyticsQueueViewProps> = ({
   const storageTrackRef = useRef<HTMLDivElement | null>(null)
 
   const telemetry = useMemo(() => {
+    if (summary) {
+      // Prefer the live (SSE-patched) copy of a record when it is newer than the summary's.
+      const liveById = new Map(records.map((r) => [r.id, r]))
+      const fresher = (r: TaskRecord) => {
+        const live = liveById.get(r.id)
+        return live && (live.update_time || 0) >= (r.update_time || 0)
+          ? live
+          : r
+      }
+      return {
+        total: summary.total,
+        recent: summary.recent.map(fresher),
+        active: summary.active
+          .map(fresher)
+          .filter((r) => isActiveState(r.state)),
+        succeededCount: summary.succeeded_count,
+        failedCount: summary.failed_count,
+        avgSec: summary.avg_sec,
+        successRate: summary.success_rate,
+        estimatedCostRMB: summary.estimated_cost_rmb,
+        modelRows: summary.model_rows.map((row) => ({
+          model: row.model,
+          count: row.count,
+          succeeded: row.succeeded,
+          avgSec: row.avg_sec,
+        })),
+      }
+    }
+
     const active = records.filter(
       (r) => r.state === "pending" || r.state === "running"
     )
@@ -129,6 +165,8 @@ export const AnalyticsQueueView: React.FC<AnalyticsQueueViewProps> = ({
       .sort((a, b) => b.count - a.count)
 
     return {
+      total: records.length,
+      recent: records.slice(0, 8),
       active,
       succeededCount: succeeded.length,
       failedCount: failed.length,
@@ -137,7 +175,7 @@ export const AnalyticsQueueView: React.FC<AnalyticsQueueViewProps> = ({
       estimatedCostRMB,
       modelRows,
     }
-  }, [records])
+  }, [records, summary])
 
   const handleCleanOrphanRefs = async () => {
     setCleaningRefs(true)
@@ -443,7 +481,7 @@ export const AnalyticsQueueView: React.FC<AnalyticsQueueViewProps> = ({
                 {telemetry.modelRows.map((row) => {
                   const pct = Math.max(
                     6,
-                    Math.round((row.count / Math.max(1, records.length)) * 100)
+                    Math.round((row.count / Math.max(1, telemetry.total)) * 100)
                   )
                   return (
                     <div
@@ -546,13 +584,13 @@ export const AnalyticsQueueView: React.FC<AnalyticsQueueViewProps> = ({
             </div>
           )}
 
-          {records.length === 0 ? (
+          {telemetry.recent.length === 0 ? (
             <div className="py-8 text-center text-xs text-muted-foreground">
               暂无任务记录
             </div>
           ) : (
             <div className="space-y-1">
-              {records.slice(0, 8).map((r) => (
+              {telemetry.recent.map((r) => (
                 <div
                   key={r.id}
                   className="flex flex-wrap items-center justify-between gap-3 rounded-2xl hover:bg-foreground/[0.035] px-3.5 py-2.5 text-xs transition-colors"

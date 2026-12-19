@@ -1249,12 +1249,22 @@ export const MasonryArtworkStream: React.FC<MasonryArtworkStreamProps> = memo(
       null
     )
 
+    const resolveScrollElement = useCallback(
+      () =>
+        embeddedScroll
+          ? streamBodyRef.current
+          : scrollContainerRef?.current ?? null,
+      [embeddedScroll, scrollContainerRef]
+    )
     useLayoutEffect(() => {
-      const target = embeddedScroll
-        ? streamBodyRef.current
-        : scrollContainerRef?.current ?? null
-      setScrollElement(target)
-    }, [embeddedScroll, scrollContainerRef])
+      setScrollElement(resolveScrollElement())
+    }, [resolveScrollElement])
+    // On the first commit a parent's ref (scrollContainerRef) is attached only after this child's layout
+    // effects have run, so it reads null there and the virtualizer renders no cards. Resolve again once
+    // the whole commit is done.
+    useEffect(() => {
+      setScrollElement(resolveScrollElement())
+    }, [resolveScrollElement])
 
     useEffect(() => {
       onSelectModeChange?.(selectMode)
@@ -1362,7 +1372,12 @@ export const MasonryArtworkStream: React.FC<MasonryArtworkStreamProps> = memo(
         }
         if (statusFilter === "succeeded" && r.state !== "succeeded") return false
         if (statusFilter === "starred" && !r.starred) return false
-        if (statusFilter === "with_refs" && !(r.ref_count > 0)) return false
+        if (
+          statusFilter === "with_refs" &&
+          !(r.ref_count > 0 || (r.ref_items?.length ?? 0) > 0)
+        ) {
+          return false
+        }
         if (
           statusFilter === "failed" &&
           r.state !== "error" &&
@@ -1382,9 +1397,10 @@ export const MasonryArtworkStream: React.FC<MasonryArtworkStreamProps> = memo(
         }
         if (modelFilter !== "all" && r.model !== modelFilter) return false
         if (q) {
-          const hay = `${r.id} ${r.model} ${r.prompt} ${r.size || ""} ${(
-            r.tags || []
-          ).join(" ")}`.toLowerCase()
+          // Must match the server's QueryRecords search text, or server hits get hidden here.
+          const hay = `${r.id} ${r.model} ${r.prompt} ${r.size || ""} ${
+            r.note || ""
+          } ${(r.tags || []).join(" ")}`.toLowerCase()
           return hay.includes(q)
         }
         return true

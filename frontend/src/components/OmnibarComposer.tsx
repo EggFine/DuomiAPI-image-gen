@@ -238,6 +238,7 @@ export const OmnibarComposer: React.FC<OmnibarComposerProps> = ({
     value: localPrompt,
     valueRef: localPromptRef,
     composingRef,
+    compositionEpoch,
     handleChange: handlePromptChange,
     handleCompositionStart,
     handleCompositionEnd,
@@ -248,14 +249,15 @@ export const OmnibarComposer: React.FC<OmnibarComposerProps> = ({
 
   const { contextSafe } = useGSAP({ scope: composerRootRef })
 
-  // Lightweight IME-safe auto-height: never mutates textarea layout while CJK IME is active
+  // Lightweight IME-safe auto-height: never mutates textarea layout while CJK IME is active, and
+  // re-measures once composition ends (compositionEpoch) even if the text did not change then.
   useLayoutEffect(() => {
     const el = textareaRef.current
     if (!el || composingRef.current) return
     el.style.height = "auto"
     const nextH = Math.min(220, Math.max(58, el.scrollHeight))
     el.style.height = `${nextH}px`
-  }, [localPrompt, composingRef])
+  }, [localPrompt, compositionEpoch, composingRef])
 
   // Calm Apple fluid settle for newly added Reference Image Chips (@图1, @图2...)
   useGSAP(
